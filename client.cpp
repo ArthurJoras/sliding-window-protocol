@@ -14,14 +14,14 @@
 #define BUFLEN 512
 #define TIMEOUT 2000
 #define MAX_RETRIES 5
-#define FILENAME_PACKET 0xFF
+#define FILENAME_PACKET 0xFFFFFFFF  // Mudado de 0xFF para evitar conflito com seq_num=255
 #define WINDOW_SIZE 5
-#define DATA_SIZE (BUFLEN - sizeof(int) - sizeof(unsigned short))
+#define DATA_SIZE (BUFLEN - sizeof(packet_header_t))
 
 typedef struct {
 	int seq_num;
 	unsigned short checksum;
-} packet_header_t;
+} __attribute__((packed)) packet_header_t;
 
 typedef struct {
 	char data[BUFLEN];
@@ -132,10 +132,12 @@ int sendWithRetry(int socket, const char* data, size_t length, struct sockaddr_i
 
 int sendFilename(int socket, const char* filename, struct sockaddr_in* server_addr, int slen) {
 	char filenameBuf[BUFLEN];
-	filenameBuf[0] = FILENAME_PACKET;
-	strncpy(filenameBuf + 1, filename, BUFLEN - 1);
+	// Colocar FILENAME_PACKET como int no início do buffer
+	*((int*)filenameBuf) = FILENAME_PACKET;
+	strncpy(filenameBuf + sizeof(int), filename, BUFLEN - sizeof(int) - 1);
+	filenameBuf[BUFLEN - 1] = '\0';
 
-	size_t packet_len = strlen(filename) + 2;
+	size_t packet_len = sizeof(int) + strlen(filename) + 1;
 	printf("Sending filename: %s\n", filename);
 
 	if (!sendWithRetry(socket, filenameBuf, packet_len, server_addr, slen)) {
@@ -163,17 +165,24 @@ void* receiveAckThread(void* arg) {
 
 			pthread_mutex_lock(&info->mutex);
 
-			for (int i = 0; i < WINDOW_SIZE; i++) {
-				if (info->window[i].seq_num == ack_num && !info->window[i].acked) {
-					info->window[i].acked = true;
+			// Verificar se o ACK é para um pacote dentro da janela atual
+			if (ack_num >= info->window_base && ack_num < info->window_base + WINDOW_SIZE) {
+				int win_idx = ack_num % WINDOW_SIZE;
+				if (info->window[win_idx].seq_num == ack_num && !info->window[win_idx].acked) {
+					info->window[win_idx].acked = true;
 					printf("ACK received for packet #%d\n", ack_num);
 
-					while (info->window[info->window_base % WINDOW_SIZE].acked &&
-					       info->window_base < info->total_packets) {
-						info->window_base++;
-						printf("Window slid to base=%d\n", info->window_base);
+					// Deslizar a janela para frente enquanto a base estiver reconhecida
+					while (info->window_base < info->total_packets) {
+						int base_idx = info->window_base % WINDOW_SIZE;
+						if (info->window[base_idx].acked && 
+						    info->window[base_idx].seq_num == info->window_base) {
+							info->window_base++;
+							printf("Window slid to base=%d\n", info->window_base);
+						} else {
+							break;
+						}
 					}
-					break;
 				}
 			}
 
@@ -240,7 +249,8 @@ void* sendFileThread(void* arg) {
 			           0, (struct sockaddr*)&info->server_addr, slen) == -1) {
 				perror("Error sending packet");
 			} else {
-				printf("Sent packet #%d (%zu data bytes)\n", info->next_seq_num, bytesRead);
+				printf("Sent packet #%d (%zu data bytes, checksum=0x%04X)\n",
+				       info->next_seq_num, bytesRead, header->checksum);
 			}
 
 			info->next_seq_num++;

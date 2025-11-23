@@ -11,11 +11,16 @@
 
 #define BUFLEN 512
 #define PORT 8888
-#define FILENAME_PACKET 0xFF
+#define FILENAME_PACKET 0xFFFFFFFF  // Mudado de 0xFF para evitar conflito com seq_num=255
 #define RECEIVED_DIR "received_files"
 #define MAX_CLIENTS 10
 #define QUEUE_SIZE 1000
-#define DATA_SIZE (BUFLEN - sizeof(int))
+#define DATA_SIZE (BUFLEN - sizeof(packet_header_t))
+
+typedef struct {
+	int seq_num;
+	unsigned short checksum;
+} __attribute__((packed)) packet_header_t;
 
 typedef struct {
 	char data[BUFLEN];
@@ -53,6 +58,18 @@ void die(const char* s) {
 	perror(s);
 	exit(1);
 }
+
+unsigned short calculate_checksum(const char* data, size_t length) {
+	unsigned int sum = 0;
+	for (size_t i = 0; i < length; i++) {
+		sum += (unsigned char)data[i];
+	}
+	// Fold 32-bit sum to 16 bits
+	while (sum >> 16) {
+		sum = (sum & 0xFFFF) + (sum >> 16);
+	}
+	return (unsigned short)~sum;
+}
 void initQueue(packet_queue_t* queue) {
 	queue->head = 0;
 	queue->tail = 0;
@@ -68,6 +85,9 @@ void enqueue(packet_queue_t* queue, packet_t* packet) {
 		queue->tail = (queue->tail + 1) % QUEUE_SIZE;
 		queue->count++;
 		pthread_cond_signal(&queue->cond);
+	} else {
+		packet_header_t* header = (packet_header_t*)packet->data;
+		printf("[WARNING] Queue full! Dropping packet seq=#%d\n", header->seq_num);
 	}
 
 	pthread_mutex_unlock(&queue->mutex);
@@ -154,6 +174,15 @@ int createSocket() {
 	if (s == -1) {
 		die("Error creating socket");
 	}
+	
+	// Aumentar buffer de recepção UDP para evitar perda de pacotes
+	int rcvbuf_size = 2 * 1024 * 1024;  // 2 MB
+	if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_size, sizeof(rcvbuf_size)) == -1) {
+		perror("Warning: Could not increase receive buffer size");
+	} else {
+		printf("UDP receive buffer set to %d bytes\n", rcvbuf_size);
+	}
+	
 	return s;
 }
 
@@ -198,15 +227,29 @@ void* handle_client(void* arg) {
 	while (true) {
 		dequeue(info->queue, &packet);
 
-		if ((unsigned char)packet.data[0] == FILENAME_PACKET) {
+		// Ignorar pacotes de filename (não deveriam chegar aqui, mas por segurança)
+		if (packet.length >= sizeof(int) && *((int*)packet.data) == FILENAME_PACKET) {
 			continue;
 		}
 
-		int recv_seq_num = *((int*)packet.data);
-		int data_length = packet.length - sizeof(int);
+		packet_header_t* header = (packet_header_t*)packet.data;
+		char* data_ptr = packet.data + sizeof(packet_header_t);
+		int recv_seq_num = header->seq_num;
+		int data_length = packet.length - sizeof(packet_header_t);
 
-		printf("[Thread %lu] Received packet seq=#%d (%d data bytes)\n",
-		       pthread_self(), recv_seq_num, data_length);
+		// Validar checksum
+		unsigned short calculated_checksum = calculate_checksum(data_ptr, data_length);
+		if (calculated_checksum != header->checksum) {
+			printf("[Thread %lu] Checksum error for packet seq=#%d! (recv=0x%04X, calc=0x%04X, len=%d)\n",
+			       pthread_self(), recv_seq_num, header->checksum, calculated_checksum, data_length);
+			continue;  // Não envia ACK para forçar retransmissão
+		}
+
+		// Log apenas a cada 100 pacotes para reduzir overhead
+		if (recv_seq_num % 100 == 0) {
+			printf("[Thread %lu] Received packet seq=#%d (%d data bytes)\n",
+			       pthread_self(), recv_seq_num, data_length);
+		}
 
 		int slen = sizeof(info->client_addr);
 		sendAck(info->socket, &info->client_addr, slen, recv_seq_num);
@@ -222,11 +265,12 @@ void* handle_client(void* arg) {
 		if (recv_seq_num == info->expected_seq_num) {
 			packetCount++;
 
-			size_t bytesWritten = fwrite(packet.data + sizeof(int), 1, data_length, file);
+			size_t bytesWritten = fwrite(data_ptr, 1, data_length, file);
 			if (bytesWritten != data_length) {
 				perror("Error writing to file");
 				break;
 			}
+			fflush(file);
 			totalBytesWritten += bytesWritten;
 			info->expected_seq_num++;
 
@@ -234,16 +278,27 @@ void* handle_client(void* arg) {
 				int buf_idx = info->expected_seq_num % REORDER_BUFFER_SIZE;
 				packet_t* buffered = &reorder_buffer[buf_idx];
 
-				int buf_data_len = buffered->length - sizeof(int);
-				size_t written = fwrite(buffered->data + sizeof(int), 1, buf_data_len, file);
+				packet_header_t* buf_header = (packet_header_t*)buffered->data;
+				char* buf_data_ptr = buffered->data + sizeof(packet_header_t);
+				int buf_data_len = buffered->length - sizeof(packet_header_t);
+
+				size_t written = fwrite(buf_data_ptr, 1, buf_data_len, file);
 				if (written != buf_data_len) {
 					perror("Error writing buffered packet to file");
 					break;
 				}
+				fflush(file);
 				totalBytesWritten += written;
 				buffer_filled[buf_idx] = false;
 				info->expected_seq_num++;
 				packetCount++;
+
+				// Verificar se é o último pacote
+				if (buf_data_len < DATA_SIZE) {
+					printf("[Thread %lu] Last packet received from buffer (seq=#%d). Transfer complete. Total: %zu bytes\n",
+					       pthread_self(), buf_header->seq_num, totalBytesWritten);
+					goto transfer_complete;
+				}
 			}
 
 			if (data_length < DATA_SIZE) {
@@ -257,13 +312,18 @@ void* handle_client(void* arg) {
 			if (!buffer_filled[buf_idx]) {
 				reorder_buffer[buf_idx] = packet;
 				buffer_filled[buf_idx] = true;
-				printf("[Thread %lu] Packet seq=#%d buffered (waiting for seq=#%d)\n",
-				       pthread_self(), recv_seq_num, info->expected_seq_num);
+			} else {
+				printf("[Thread %lu] Buffer position %d already filled! Cannot buffer seq=#%d (expected=%d)\n",
+				       pthread_self(), buf_idx, recv_seq_num, info->expected_seq_num);
 			}
 		} else {
 			printf("[Thread %lu] Duplicate packet seq=#%d ignored\n", pthread_self(), recv_seq_num);
 		}
 	}
+
+transfer_complete:
+	// Give time for final ACKs to be sent before cleanup
+	usleep(100000);  // 100ms delay
 
 	fclose(file);
 	free(info->received_packets);
@@ -343,16 +403,21 @@ void* packetDispatcher(void* arg) {
 			continue;
 		}
 
-		if ((unsigned char)buf[0] == FILENAME_PACKET) {
+		// Verificar se é pacote de filename (primeiro int == FILENAME_PACKET)
+		if (recv_len >= sizeof(int) && *((int*)buf) == FILENAME_PACKET) {
 			char filename[256];
-			strncpy(filename, buf + 1, recv_len - 1);
-			filename[recv_len - 1] = '\0';
+			strncpy(filename, buf + sizeof(int), recv_len - sizeof(int));
+			filename[recv_len - sizeof(int)] = '\0';
 
-			printClientInfo(&from_addr, filename);
+			// Verificar se cliente já existe (retry do filename)
+			client_info_t* existing = findClient(&from_addr);
+			if (existing == NULL) {
+				printClientInfo(&from_addr, filename);
+				createClient(socket, &from_addr, filename);
+			}
 
+			// Sempre envia ACK (mesmo se for retry)
 			sendFilenameAck(socket, &from_addr, fromlen);
-
-			createClient(socket, &from_addr, filename);
 		} else {
 			client_info_t* client = findClient(&from_addr);
 			if (client != NULL) {
