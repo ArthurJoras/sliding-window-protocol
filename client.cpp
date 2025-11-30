@@ -175,7 +175,7 @@ void* receiveAckThread(void* arg) {
 					// Deslizar a janela para frente enquanto a base estiver reconhecida
 					while (info->window_base < info->total_packets) {
 						int base_idx = info->window_base % WINDOW_SIZE;
-						if (info->window[base_idx].acked && 
+						if (info->window[base_idx].acked &&
 						    info->window[base_idx].seq_num == info->window_base) {
 							info->window_base++;
 							printf("Window slid to base=%d\n", info->window_base);

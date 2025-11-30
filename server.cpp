@@ -174,7 +174,7 @@ int createSocket() {
 	if (s == -1) {
 		die("Error creating socket");
 	}
-	
+
 	// Aumentar buffer de recepção UDP para evitar perda de pacotes
 	int rcvbuf_size = 2 * 1024 * 1024;  // 2 MB
 	if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_size, sizeof(rcvbuf_size)) == -1) {
@@ -182,7 +182,7 @@ int createSocket() {
 	} else {
 		printf("UDP receive buffer set to %d bytes\n", rcvbuf_size);
 	}
-	
+
 	return s;
 }
 
